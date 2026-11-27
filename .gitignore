@@ -2,3 +2,5 @@ __pycache__/
 .venv/
 *.pwm
 *.pwm.bak
+*.log
+*.log.[0-9]
