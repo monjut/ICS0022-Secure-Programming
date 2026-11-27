@@ -1,48 +1,17 @@
-"""Checkpoint 2 tests. Run with: python -m unittest discover -s tests -v"""
-import base64
-import contextlib
-import io
+"""Vault behaviour: round trip, encryption at rest, authentication, tampering,
+session lifecycle and the CLI never printing passwords.
+Run with: python -m unittest discover -s tests -v"""
 import json
 import os
-import tempfile
 import unittest
 from unittest import mock
 
-from pwmanager import cli, crypto, storage, users
+try:
+    from helpers import FAST, PW, VaultTestCase, edit_file, flip, pw, read_bytes, secret_of
+except ImportError:  # run as a package: python -m unittest discover
+    from tests.helpers import FAST, PW, VaultTestCase, edit_file, flip, pw, read_bytes, secret_of
 
-PW = "correct horse battery 42"
-FAST = (crypto.MIN_M_KIB, crypto.MIN_T, crypto.MIN_P)  # keep the suite quick
-
-
-def pw(text: str = PW) -> bytearray:
-    return bytearray(text.encode())
-
-
-def edit_file(path, fn):
-    with open(path) as f:
-        doc = json.load(f)
-    fn(doc)
-    with open(path, "w") as f:
-        json.dump(doc, f)
-
-
-def flip(b64: str) -> str:
-    raw = bytearray(base64.b64decode(b64))
-    raw[0] ^= 1
-    return base64.b64encode(bytes(raw)).decode()
-
-
-class VaultTestCase(unittest.TestCase):
-    def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self._tmp.cleanup)
-        self.path = os.path.join(self._tmp.name, "vault", "vault.pwm")
-
-    def make(self, **kw):
-        return users.create_vault(self.path, pw(), kdf=FAST, **kw)
-
-    def unlock(self, password=PW):
-        return users.unlock(self.path, pw(password))
+from pwmanager import crypto, storage, users
 
 
 class RoundTrip(VaultTestCase):
@@ -52,7 +21,9 @@ class RoundTrip(VaultTestCase):
         s.lock()
         s2 = self.unlock()
         e = s2.get_entry("github")  # case-insensitive
-        self.assertEqual((e["username"], e["password"], e["tags"]), ("alice", "s3cret-pass!", ["dev"]))
+        with e["password"] as secret:
+            self.assertEqual(secret.reveal_text(), "s3cret-pass!")
+        self.assertEqual((e["username"], e["tags"]), ("alice", ["dev"]))
 
     def test_list_never_contains_passwords(self):
         s = self.make()
@@ -66,7 +37,7 @@ class RoundTrip(VaultTestCase):
         s = self.make()
         s.add_entry("A", "u", "p1")
         s.update_entry("A", password="p2")
-        self.assertEqual(self.unlock().get_entry("A")["password"], "p2")
+        self.assertEqual(secret_of(self.unlock(), "A"), "p2")
         s.delete_entry("A")
         with self.assertRaises(users.EntryError):
             self.unlock().get_entry("A")
@@ -77,12 +48,21 @@ class RoundTrip(VaultTestCase):
         with self.assertRaises(users.EntryError):
             s.add_entry("a", "u", "p")
 
+    def test_many_entries_survive_reopen(self):
+        s = self.make()
+        for i in range(25):
+            s.add_entry(f"site{i}", f"user{i}", f"pass-{i}-value")
+        s.lock()
+        s2 = self.unlock()
+        self.assertEqual(len(s2.list_entries()), 25)
+        self.assertEqual(secret_of(s2, "site17"), "pass-17-value")
+
 
 class AtRest(VaultTestCase):
     def test_file_contains_no_plaintext(self):
         s = self.make()
         s.add_entry("UniqueSiteName", "unique_user_name", "unique-password-value", notes="unique note text")
-        raw = open(self.path, "rb").read()
+        raw = read_bytes(self.path)
         for needle in (b"UniqueSiteName", b"unique_user_name", b"unique-password-value", b"unique note text"):
             self.assertNotIn(needle, raw)
 
@@ -104,17 +84,18 @@ class AtRest(VaultTestCase):
         s = self.make()
         s.add_entry("A", "u", "p")
         self.assertTrue(os.path.exists(self.path + ".bak"))
-        storage.parse(open(self.path + ".bak", "rb").read())  # still a valid vault file
+        storage.parse(read_bytes(self.path + ".bak"))  # still a valid vault file
 
     def test_failed_write_keeps_old_file_and_memory_state(self):
         s = self.make()
         s.add_entry("A", "u", "p")
-        before = open(self.path, "rb").read()
+        before = read_bytes(self.path)
         with mock.patch("pwmanager.storage.os.replace", side_effect=OSError("boom")):
             with self.assertRaises(OSError):
                 s.add_entry("B", "u", "p")
-        self.assertEqual(open(self.path, "rb").read(), before)
+        self.assertEqual(read_bytes(self.path), before)
         self.assertEqual([e["name"] for e in s.list_entries()], ["A"])
+        self.assertEqual(secret_of(s, "A"), "p")  # secrets restored after rollback
         leftovers = [f for f in os.listdir(os.path.dirname(self.path)) if f.endswith(".tmp")]
         self.assertEqual(leftovers, [])
 
@@ -130,15 +111,26 @@ class Authentication(VaultTestCase):
         with self.assertRaises(users.UnlockError):
             self.unlock("this is not the password")
 
+    def test_empty_and_huge_password_fail_closed(self):
+        self.make()
+        for bad in ("", "x" * 5000):
+            with self.assertRaises(users.UnlockError):
+                self.unlock(bad)
+
     def test_missing_file_is_distinct_for_cli_hint(self):
         with self.assertRaises(FileNotFoundError):
             self.unlock()
 
     def test_weak_passwords_rejected(self):
-        for bad in ("short", "aaaaaaaaaaaaaaaa", "password123", "correcthorsebatterystaple"):
-            with self.assertRaises(users.WeakPasswordError, msg=bad):
+        for bad in ("short", "aaaaaaaaaaaaaaaa", "password123", "correcthorsebatterystaple",
+                    "has\ncontrol chars in it", "x" * 1025):
+            with self.assertRaises(users.WeakPasswordError, msg=bad[:10]):
                 users.create_vault(self.path, pw(bad), kdf=FAST)
         self.assertFalse(os.path.exists(self.path))
+
+    def test_invalid_utf8_master_password_rejected(self):
+        with self.assertRaises(users.WeakPasswordError):
+            users.create_vault(self.path, bytearray(b"\xff\xfe valid length though 12345"), kdf=FAST)
 
     def test_password_buffer_is_wiped(self):
         buf = pw()
@@ -147,6 +139,17 @@ class Authentication(VaultTestCase):
         buf2 = pw()
         users.unlock(self.path, buf2)
         self.assertEqual(bytes(buf2), bytes(len(buf2)))
+
+    def test_password_buffer_is_wiped_on_failure_too(self):
+        self.make()
+        bad = pw("this is not the password")
+        with self.assertRaises(users.UnlockError):
+            users.unlock(self.path, bad)
+        self.assertEqual(bytes(bad), bytes(len(bad)))
+        weak = pw("short")
+        with self.assertRaises(users.WeakPasswordError):
+            users.create_vault(self.path + "2", weak, kdf=FAST)
+        self.assertEqual(bytes(weak), bytes(len(weak)))
 
     def test_backoff_between_failed_attempts(self):
         self.make()
@@ -158,6 +161,14 @@ class Authentication(VaultTestCase):
         u.unlock(pw())
         self.assertEqual(sleeps, [1, 2])
         self.assertEqual(u.failures, 0)
+
+    def test_backoff_is_capped(self):
+        self.make()
+        sleeps = []
+        u = users.Unlocker(self.path, sleep=sleeps.append)
+        u.failures = 50
+        u.unlock(pw())
+        self.assertEqual(sleeps, [users.MAX_BACKOFF_S])
 
 
 class Tamper(VaultTestCase):
@@ -171,6 +182,7 @@ class Tamper(VaultTestCase):
 
     def assert_fails(self, fn):
         edit_file(self.path, fn)
+        os.chmod(self.path, 0o600)
         with self.assertRaises(users.UnlockError):
             self.unlock()
 
@@ -208,6 +220,15 @@ class Tamper(VaultTestCase):
     def test_garbage_file(self):
         with open(self.path, "wb") as f:
             f.write(b"\x00\xff not json")
+        os.chmod(self.path, 0o600)
+        with self.assertRaises(users.UnlockError):
+            self.unlock()
+
+    def test_truncated_file(self):
+        raw = read_bytes(self.path)
+        with open(self.path, "wb") as f:
+            f.write(raw[: len(raw) // 2])
+        os.chmod(self.path, 0o600)
         with self.assertRaises(users.UnlockError):
             self.unlock()
 
@@ -215,6 +236,7 @@ class Tamper(VaultTestCase):
         with self.assertRaises(users.UnlockError) as wrong:
             self.unlock("this is not the password")
         edit_file(self.path, lambda d: d["body"].__setitem__("ct", flip(d["body"]["ct"])))
+        os.chmod(self.path, 0o600)
         with self.assertRaises(users.UnlockError) as corrupt:
             self.unlock()
         self.assertEqual(str(wrong.exception), str(corrupt.exception))
@@ -251,7 +273,7 @@ class SessionLifecycle(VaultTestCase):
         s.change_password(pw(), pw("a brand new passphrase 99"))
         with self.assertRaises(users.UnlockError):
             self.unlock()
-        self.assertEqual(self.unlock("a brand new passphrase 99").get_entry("A")["password"], "keepme")
+        self.assertEqual(secret_of(self.unlock("a brand new passphrase 99"), "A"), "keepme")
 
     def test_change_master_password_checks_old_and_strength(self):
         s = self.make()
@@ -260,6 +282,11 @@ class SessionLifecycle(VaultTestCase):
         with self.assertRaises(users.WeakPasswordError):
             s.change_password(pw(), pw("short"))
         self.unlock()  # unchanged
+
+    def test_context_manager_locks(self):
+        with self.make() as s:
+            s.add_entry("A", "u", "p")
+        self.assertTrue(s.locked)
 
 
 class Generator(unittest.TestCase):
@@ -273,20 +300,23 @@ class Generator(unittest.TestCase):
     def test_no_symbols_option(self):
         self.assertTrue(crypto.generate_password(30, symbols=False).isalnum())
 
-    def test_too_short(self):
-        with self.assertRaises(ValueError):
-            crypto.generate_password(4)
+    def test_bounds(self):
+        for bad in (4, 7, 129, True, "20", 20.0):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                crypto.generate_password(bad)
+        crypto.generate_password(8)
+        crypto.generate_password(128)
+
+    def test_secret_variant_is_masked_and_wipeable(self):
+        s = crypto.generate_password_secret(24)
+        self.assertEqual(len(s), 24)
+        self.assertNotIn(s.reveal_text(), repr(s))
+        buf = s._buf
+        s.wipe()
+        self.assertEqual(bytes(buf), bytes(24))
 
 
 class CliNeverPrintsPasswords(VaultTestCase):
-    def run_cli(self, argv, secrets):
-        out, err = io.StringIO(), io.StringIO()
-        with mock.patch("pwmanager.cli.getpass.getpass", side_effect=list(secrets)), \
-                mock.patch("pwmanager.users.time.sleep"), \
-                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = cli.main(["--vault", self.path] + argv)
-        return code, out.getvalue(), err.getvalue()
-
     def test_flow(self):
         entry_pw = "entry-pass-VALUE-1234"
         self.assertEqual(self.run_cli(["init"], [PW, PW])[0], 0)
@@ -316,9 +346,24 @@ class CliNeverPrintsPasswords(VaultTestCase):
         self.run_cli(["init"], [PW, PW])
         code, out, err = self.run_cli(["add", "Gen"], [PW, ""])
         self.assertEqual(code, 0)
-        stored = self.unlock().get_entry("Gen")["password"]
+        stored = secret_of(self.unlock(), "Gen")
         self.assertEqual(len(stored), 20)
         self.assertNotIn(stored, out + err)
+
+    def test_init_mismatch_and_weak(self):
+        code, _, err = self.run_cli(["init"], [PW, "different password 1",
+                                               PW, PW])
+        self.assertEqual(code, 0)  # second attempt succeeds
+        self.assertIn("do not match", err)
+        self.assertTrue(os.path.exists(self.path))
+
+    def test_passwd_via_cli(self):
+        self.run_cli(["init"], [PW, PW])
+        new = "another long passphrase 77"
+        code, out, err = self.run_cli(["passwd"], [PW, PW, new, new])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.unlock(new).list_entries(), [])
+        self.assertNotIn(new, out + err)
 
 
 if __name__ == "__main__":
