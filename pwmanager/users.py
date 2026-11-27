@@ -1,24 +1,33 @@
 """User management component.
 
 Lifecycle of the master credential (create, unlock, change, lock) and the
-unlocked session. Orchestrates crypto and storage but never touches the file
-format or the ciphers itself.
+unlocked session. Orchestrates crypto, storage, validation and audit logging but
+never touches the file format or the ciphers itself.
+
+Access control model: a vault belongs to exactly one user (its ``owner`` id,
+fixed at creation and stored inside the encrypted body). A ``Session`` is that
+user's authenticated handle. EVERY record operation goes through
+``Session._require`` (unlocked and not idle-expired) and, when it touches a
+record, ``Session._authorize`` (the record must belong to the session's owner).
+Anything else is denied and audited.
 """
 from __future__ import annotations
 
-import copy
+import copy  # noqa: F401  (kept out of use on purpose: SecretBytes refuses deep copies)
 import hmac
-import json
 import secrets
 import time
 from dataclasses import replace
 from datetime import datetime, timezone
 
-from . import crypto, storage
+from . import audit, body as bodyfmt, crypto, secure, storage, validation
+from .secure import SecretBytes
+from .validation import ValidationError  # re-exported for callers
 
 IDLE_TIMEOUT_S = 120
 MAX_BACKOFF_S = 30
 MIN_PASSWORD_LEN = 12
+MAX_MASTER_BYTES = 1024
 
 # Small built-in deny list; swap in a larger list file later.
 COMMON_PASSWORDS = {
@@ -27,8 +36,6 @@ COMMON_PASSWORDS = {
     "administrator", "welcome12345", "changeme1234", "passwordpassword",
     "correcthorsebatterystaple", "000000000000", "111111111111",
 }
-
-_ENTRY_STR_FIELDS = ("id", "name", "username", "password", "url", "notes", "created", "modified")
 
 
 class UnlockError(Exception):
@@ -43,60 +50,58 @@ class VaultExistsError(Exception):
     pass
 
 
-class SessionLocked(Exception):
-    pass
+class AccessDenied(Exception):
+    """The caller may not perform this operation on this record."""
+
+
+class SessionLocked(AccessDenied):
+    """The session is locked (manually or by the idle timeout)."""
 
 
 class EntryError(Exception):
     pass
 
 
+InsecureVaultError = storage.InsecureVaultError
+
+
 def check_strength(password) -> None:
+    raw, owned = secure.own_bytes(password)
     try:
-        text = bytes(password).decode("utf-8")
-    except UnicodeDecodeError:
-        raise WeakPasswordError("password must be valid UTF-8") from None
-    if len(text) < MIN_PASSWORD_LEN:
-        raise WeakPasswordError(f"master password must be at least {MIN_PASSWORD_LEN} characters")
-    if text.lower() in COMMON_PASSWORDS or len(set(text)) < 4:
-        raise WeakPasswordError("master password is too common or too repetitive")
+        if len(raw) > MAX_MASTER_BYTES:
+            raise WeakPasswordError("master password is too long")
+        if any(b < 0x20 or b == 0x7F for b in raw):
+            raise WeakPasswordError("master password must not contain control characters")
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            raise WeakPasswordError("master password must be valid UTF-8") from None
+        if len(text) < MIN_PASSWORD_LEN:
+            raise WeakPasswordError(f"master password must be at least {MIN_PASSWORD_LEN} characters")
+        if text.lower() in COMMON_PASSWORDS or len(set(text)) < 4:
+            raise WeakPasswordError("master password is too common or too repetitive")
+    finally:
+        if owned:
+            secure.wipe_bytes(raw)
 
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def _validate_body(body) -> tuple[list[dict], int]:
-    """Runs only after authentication succeeded, so failures mean a buggy/foreign writer."""
-    if not isinstance(body, dict) or set(body) != {"entries", "counter"}:
-        raise ValueError("bad body")
-    counter = body["counter"]
-    if not isinstance(counter, int) or isinstance(counter, bool):
-        raise ValueError("bad body")
-    entries = body["entries"]
-    if not isinstance(entries, list):
-        raise ValueError("bad body")
-    for e in entries:
-        if not isinstance(e, dict) or set(e) != set(_ENTRY_STR_FIELDS) | {"tags"}:
-            raise ValueError("bad entry")
-        if not all(isinstance(e[k], str) for k in _ENTRY_STR_FIELDS):
-            raise ValueError("bad entry")
-        if not isinstance(e["tags"], list) or not all(isinstance(t, str) for t in e["tags"]):
-            raise ValueError("bad entry")
-    return entries, counter
-
-
 class Session:
-    """Unlocked vault. Plaintext entries and the vault key live only here."""
+    """Unlocked vault. Plaintext secrets and the vault key live only here."""
 
     def __init__(self, path, vault_key: bytearray, header: storage.VaultFile,
-                 entries: list[dict], counter: int,
+                 entries: list[dict], counter: int, owner: str,
                  idle_timeout: float = IDLE_TIMEOUT_S, clock=time.monotonic):
         self._path = path
         self._vk = vault_key
+        self._vk_locked = secure.lock_pages(vault_key)
         self._hdr = header
         self._entries = entries
         self._counter = counter
+        self._owner = owner
         self._idle_timeout = idle_timeout
         self._clock = clock
         self._last = clock()
@@ -107,97 +112,205 @@ class Session:
     def locked(self) -> bool:
         return self._locked
 
-    def lock(self) -> None:
-        """Wipe the vault key and drop all plaintext."""
-        crypto.wipe(self._vk)
+    @property
+    def user_id(self) -> str:
+        return self._owner
+
+    @property
+    def idle_timeout(self) -> float:
+        return self._idle_timeout
+
+    def _wipe_all(self) -> None:
         for e in self._entries:
-            e["password"] = ""
+            e["password"].wipe()
         self._entries.clear()
+        secure.wipe(self._vk)
+        if self._vk_locked:
+            secure.unlock_pages(self._vk)
+            self._vk_locked = False
         self._locked = True
 
-    def _require(self) -> None:
-        if not self._locked and self._clock() - self._last > self._idle_timeout:
-            self.lock()
+    def lock(self, reason: str = "manual") -> None:
+        """Wipe the vault key and every secret. Safe to call twice."""
         if self._locked:
+            return
+        self._wipe_all()
+        audit.log_event("session_locked", reason=reason)
+
+    def __enter__(self) -> "Session":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.lock()
+
+    def __del__(self) -> None:
+        try:
+            if not self._locked:
+                self._wipe_all()
+        except Exception:
+            pass
+
+    # ---- access control ----------------------------------------------
+    def _require(self, action: str) -> None:
+        """Gate for every operation: authenticated (unlocked) and not idle-expired."""
+        if not self._locked and self._clock() - self._last > self._idle_timeout:
+            self.lock(reason="idle")
+        if self._locked:
+            audit.log_event("access_denied", "warning", action=action, reason="locked")
             raise SessionLocked("session is locked")
         self._last = self._clock()
 
-    # ---- reading -----------------------------------------------------
-    def list_entries(self) -> list[dict]:
-        """Summaries only: the password field is never included."""
-        self._require()
-        return [
-            {k: e[k] for k in ("id", "name", "username", "url", "modified")}
-            for e in sorted(self._entries, key=lambda e: e["name"].casefold())
-        ]
+    def _authorize(self, action: str, entry: dict) -> None:
+        """Gate for every operation on a record: it must belong to this user."""
+        if entry.get("owner") != self._owner:
+            audit.log_event("access_denied", "warning", action=action,
+                            entry_id=entry.get("id", ""), reason="foreign_owner")
+            raise AccessDenied("access denied")
 
-    def get_entry(self, ref: str) -> dict:
-        self._require()
-        return copy.deepcopy(self._find(ref))
-
-    def _find(self, ref: str) -> dict:
-        for e in self._entries:
+    # ---- lookup ------------------------------------------------------
+    def _resolve(self, ref) -> dict:
+        ref = validation.validate_ref(ref)
+        for e in self._entries:  # an id may point at any record: _authorize decides
             if e["id"] == ref:
                 return e
-        matches = [e for e in self._entries if e["name"].casefold() == ref.casefold()]
+        key = validation.name_key(ref)  # names are only matched among the owner's records
+        matches = [e for e in self._entries
+                   if e["owner"] == self._owner and validation.name_key(e["name"]) == key]
         if len(matches) == 1:
             return matches[0]
         raise EntryError("no such entry")
 
+    def _own_entries(self) -> list[dict]:
+        return [e for e in self._entries if e["owner"] == self._owner]
+
+    # ---- reading -----------------------------------------------------
+    def list_entries(self) -> list[dict]:
+        """Summaries of the owner's records. The password is never included."""
+        self._require("list")
+        return [
+            {k: e[k] for k in ("id", "name", "username", "url", "modified")}
+            for e in sorted(self._own_entries(), key=lambda e: e["name"].casefold())
+        ]
+
+    def get_entry(self, ref) -> dict:
+        """Full record. ``password`` is a fresh SecretBytes the caller must wipe."""
+        self._require("read")
+        e = self._resolve(ref)
+        self._authorize("read", e)
+        audit.log_event("entry_read", entry_id=e["id"])
+        return {
+            "id": e["id"], "name": e["name"], "username": e["username"], "url": e["url"],
+            "notes": e["notes"], "tags": list(e["tags"]), "created": e["created"],
+            "modified": e["modified"], "password": e["password"].copy(),
+        }
+
     # ---- mutating ----------------------------------------------------
-    def _mutate(self, change) -> None:
-        snapshot = copy.deepcopy(self._entries)
+    @staticmethod
+    def _clone(e: dict) -> dict:
+        return {**e, "tags": list(e["tags"]), "password": e["password"].copy()}
+
+    @staticmethod
+    def _discard(entries: list[dict]) -> None:
+        for e in entries:
+            e["password"].wipe()
+
+    def _mutate(self, change, retire: list | None = None) -> None:
+        """Apply ``change`` and save; on any failure restore the previous state.
+        Secrets that were replaced or removed (``retire``) and the rollback
+        snapshot are always wiped."""
+        retire = retire if retire is not None else []
+        snapshot = [self._clone(e) for e in self._entries]
         try:
             change()
             self._save()
         except BaseException:
+            self._discard(self._entries)
             self._entries[:] = snapshot
             raise
+        else:
+            self._discard(snapshot)
+        finally:
+            for secret in retire:
+                secret.wipe()
 
-    def add_entry(self, name: str, username: str, password: str, url: str = "",
-                  notes: str = "", tags: list[str] | None = None) -> str:
-        self._require()
-        name = name.strip()
-        if not name:
-            raise EntryError("name must not be empty")
-        if any(e["name"].casefold() == name.casefold() for e in self._entries):
+    def _name_taken(self, name: str, except_id: str | None = None) -> bool:
+        key = validation.name_key(name)
+        return any(validation.name_key(e["name"]) == key and e["id"] != except_id
+                   for e in self._own_entries())
+
+    def add_entry(self, name, username, password, url="", notes="", tags=None) -> str:
+        self._require("create")
+        fields = validation.validate_entry_fields(
+            name=name, username=username, url=url, notes=notes, tags=tags)
+        if self._name_taken(fields["name"]):
             raise EntryError("an entry with that name already exists")
+        if len(self._entries) >= bodyfmt.MAX_ENTRIES:
+            raise EntryError("the vault is full")
+        secret = validation.password_secret(password)
         stamp = _now()
         entry = {
-            "id": secrets.token_hex(8), "name": name, "username": username,
-            "password": password, "url": url, "notes": notes,
-            "tags": list(tags or []), "created": stamp, "modified": stamp,
+            "id": secrets.token_hex(8), **fields, "password": secret,
+            "created": stamp, "modified": stamp, "owner": self._owner,
         }
-        self._mutate(lambda: self._entries.append(entry))
+        try:
+            self._mutate(lambda: self._entries.append(entry))
+        except BaseException:
+            secret.wipe()
+            raise
+        audit.log_event("entry_added", entry_id=entry["id"])
         return entry["id"]
 
-    def update_entry(self, ref: str, **fields) -> None:
-        self._require()
+    def update_entry(self, ref, **fields) -> None:
+        self._require("update")
+        target = self._resolve(ref)
+        self._authorize("update", target)
         allowed = {"name", "username", "password", "url", "notes", "tags"}
         if not fields or set(fields) - allowed:
             raise EntryError("nothing valid to update")
-        target = self._find(ref)
+        password = fields.pop("password", None)
+        clean = validation.validate_update(fields)
+        if "name" in clean and self._name_taken(clean["name"], except_id=target["id"]):
+            raise EntryError("an entry with that name already exists")
+        new_secret = validation.password_secret(password) if password is not None else None
+        retire: list = []
 
         def change():
-            target.update(fields)
+            target.update(clean)
+            if new_secret is not None:
+                retire.append(target["password"])
+                target["password"] = new_secret
             target["modified"] = _now()
 
-        self._mutate(change)
+        try:
+            self._mutate(change, retire)
+        except BaseException:
+            if new_secret is not None:
+                new_secret.wipe()
+            raise
+        audit.log_event("entry_updated", entry_id=target["id"])
 
-    def delete_entry(self, ref: str) -> None:
-        self._require()
-        target = self._find(ref)
-        self._mutate(lambda: self._entries.remove(target))
+    def delete_entry(self, ref) -> None:
+        self._require("delete")
+        target = self._resolve(ref)
+        self._authorize("delete", target)
+        entry_id = target["id"]
+        retire: list = []
+
+        def change():
+            self._entries.remove(target)
+            retire.append(target["password"])
+
+        self._mutate(change, retire)
+        audit.log_event("entry_deleted", entry_id=entry_id)
 
     def _save(self) -> None:
         h = self._hdr
-        body = {"entries": self._entries, "counter": self._counter + 1}
-        plain = bytearray(json.dumps(body, separators=(",", ":")).encode("utf-8"))
+        plain = bodyfmt.encode_body(self._entries, self._counter + 1, self._owner)
         try:
             aad = crypto.header_aad(h.m_kib, h.t, h.p, h.salt)
             nonce, ct = crypto.encrypt(self._vk, plain, aad)  # fresh nonce on every save
         finally:
-            crypto.wipe(plain)
+            secure.wipe(plain)
         new_hdr = replace(h, body_nonce=nonce, body_ct=ct)
         storage.write_vault(self._path, new_hdr)
         self._hdr = new_hdr
@@ -209,21 +322,28 @@ class Session:
 
         The vault key itself does not change. The header (including the salt) is
         bound as AAD to the body, so the body is re-encrypted too; this is cheap
-        because the entries are already in memory.
+        because the entries are already in memory. Both password buffers are
+        wiped whatever the outcome.
         """
-        self._require()
-        kek_old = kek_new = None
+        kek_old = kek_new = vk_check = None
         try:
+            self._require("change_password")
             h = self._hdr
             try:
                 kek_old = crypto.derive_kek(old_password, h.salt, h.m_kib, h.t, h.p)
                 aad_old = crypto.header_aad(h.m_kib, h.t, h.p, h.salt)
-                vk = crypto.decrypt(kek_old, h.wrapped_nonce, h.wrapped_ct, aad_old)
+                vk_check = crypto.decrypt(kek_old, h.wrapped_nonce, h.wrapped_ct, aad_old)
             except crypto.CryptoError:
+                audit.log_event("master_password_change_failed", "warning", reason="bad_current_password")
                 raise UnlockError("cannot unlock") from None
-            if not hmac.compare_digest(vk, bytes(self._vk)):
+            if not hmac.compare_digest(vk_check, self._vk):
+                audit.log_event("master_password_change_failed", "warning", reason="bad_current_password")
                 raise UnlockError("cannot unlock")
-            check_strength(new_password)
+            try:
+                check_strength(new_password)
+            except WeakPasswordError:
+                audit.log_event("master_password_change_failed", reason="weak_password")
+                raise
 
             m, t, p = crypto.DEFAULT_KDF
             salt = crypto.random_salt()
@@ -231,75 +351,108 @@ class Session:
             aad_new = crypto.header_aad(m, t, p, salt)
             w_nonce, w_ct = crypto.encrypt(kek_new, self._vk, aad_new)
 
-            plain = bytearray(json.dumps(
-                {"entries": self._entries, "counter": self._counter + 1},
-                separators=(",", ":")).encode("utf-8"))
+            plain = bodyfmt.encode_body(self._entries, self._counter + 1, self._owner)
             try:
                 b_nonce, b_ct = crypto.encrypt(self._vk, plain, aad_new)
             finally:
-                crypto.wipe(plain)
+                secure.wipe(plain)
 
             new_hdr = storage.VaultFile(m, t, p, salt, w_nonce, w_ct, b_nonce, b_ct)
             storage.write_vault(self._path, new_hdr)
             self._hdr = new_hdr
             self._counter += 1
+            audit.log_event("master_password_changed")
         finally:
-            for secret in (old_password, new_password, kek_old, kek_new):
-                crypto.wipe(secret)
+            for secret in (old_password, new_password, kek_old, kek_new, vk_check):
+                secure.wipe(secret)
 
 
 def create_vault(path: str, password: bytearray, kdf: tuple[int, int, int] = crypto.DEFAULT_KDF,
                  **session_kwargs) -> Session:
-    """Create a new vault. The password buffer is wiped before returning."""
-    kek = None
+    """Create a new vault owned by a fresh user id. The password buffer is wiped
+    before returning, whatever the outcome."""
+    kek = vk = None
+    session = None
     try:
+        path = validation.validate_vault_path(path, "vault path")
         if storage.exists(path):
             raise VaultExistsError("a vault already exists at that path")
-        check_strength(password)
+        try:
+            check_strength(password)
+        except WeakPasswordError:
+            audit.log_event("vault_create_failed", reason="weak_password")
+            raise
         m, t, p = kdf
         salt = crypto.random_salt()
         kek = crypto.derive_kek(password, salt, m, t, p)
         aad = crypto.header_aad(m, t, p, salt)
         vk = crypto.random_key()
         w_nonce, w_ct = crypto.encrypt(kek, vk, aad)
-        header = storage.VaultFile(m, t, p, salt, w_nonce, w_ct, b"\x00" * crypto.NONCE_LEN, b"\x00" * 16)
-        session = Session(path, vk, header, [], 0, **session_kwargs)
+        header = storage.VaultFile(m, t, p, salt, w_nonce, w_ct,
+                                   b"\x00" * crypto.NONCE_LEN, b"\x00" * 16)
+        session = Session(path, vk, header, [], 0, secrets.token_hex(8), **session_kwargs)
         session._save()  # writes the real (empty) body
+        audit.log_event("vault_created")
         return session
+    except BaseException:
+        if session is not None:
+            session._wipe_all()
+        else:
+            secure.wipe(vk)
+        raise
     finally:
-        crypto.wipe(password)
-        crypto.wipe(kek)
+        secure.wipe(password)
+        secure.wipe(kek)
 
 
 def unlock(path: str, password: bytearray, **session_kwargs) -> Session:
-    """Open an existing vault. Every failure is the same generic UnlockError.
-
-    A missing file raises FileNotFoundError so the CLI can suggest `init`.
-    The password buffer is wiped before returning.
-    """
+    """Open an existing vault. Wrong password, tampering and corruption are all
+    the same generic UnlockError. A missing file raises FileNotFoundError so the
+    CLI can suggest `init`; a vault that other users could read or replace raises
+    InsecureVaultError before any key derivation. The password buffer is wiped
+    before returning."""
     kek = vk = None
+    entries: list[dict] = []
     ok = False
     try:
+        path = validation.validate_vault_path(path, "vault path")
         try:
+            storage.check_private(path)
             vf = storage.read_vault(path)
             crypto.check_kdf_params(vf.m_kib, vf.t, vf.p)  # enforced minimums: no downgrade
             kek = crypto.derive_kek(password, vf.salt, vf.m_kib, vf.t, vf.p)
             aad = crypto.header_aad(vf.m_kib, vf.t, vf.p, vf.salt)
-            vk = bytearray(crypto.decrypt(kek, vf.wrapped_nonce, vf.wrapped_ct, aad))
-            body = json.loads(crypto.decrypt(vk, vf.body_nonce, vf.body_ct, aad).decode("utf-8"))
-            entries, counter = _validate_body(body)  # authenticate first, parse after
+            vk = crypto.decrypt(kek, vf.wrapped_nonce, vf.wrapped_ct, aad)
+            plain = crypto.decrypt(vk, vf.body_nonce, vf.body_ct, aad)
+            try:
+                entries, counter, owner = bodyfmt.decode_body(plain)  # authenticate first, parse after
+            finally:
+                secure.wipe(plain)
         except FileNotFoundError:
             raise
-        except (storage.StorageError, crypto.CryptoError, ValueError, OSError):
+        except InsecureVaultError:
+            audit.log_event("insecure_vault", "warning")
+            raise
+        except (storage.StorageError, crypto.CryptoError, bodyfmt.BodyError, OSError):
+            audit.log_event("unlock_failure", "warning", reason="cannot_unlock")
             raise UnlockError("cannot unlock") from None
-        session = Session(path, vk, vf, entries, counter, **session_kwargs)
+
+        if owner is None:  # Checkpoint 2 vault: adopt a fresh owner id, saved on the next write
+            owner = secrets.token_hex(8)
+            for e in entries:
+                e["owner"] = owner
+            audit.log_event("vault_migrated", count=len(entries))
+        session = Session(path, vk, vf, entries, counter, owner, **session_kwargs)
         ok = True
+        audit.log_event("unlock_success")
         return session
     finally:
-        crypto.wipe(password)
-        crypto.wipe(kek)
+        secure.wipe(password)
+        secure.wipe(kek)
         if not ok:
-            crypto.wipe(vk)
+            secure.wipe(vk)
+            for e in entries:
+                e["password"].wipe()
 
 
 class Unlocker:
@@ -312,7 +465,9 @@ class Unlocker:
 
     def unlock(self, password: bytearray, **session_kwargs) -> Session:
         if self.failures:
-            (self._sleep or time.sleep)(min(2 ** (self.failures - 1), MAX_BACKOFF_S))
+            delay = min(2 ** (self.failures - 1), MAX_BACKOFF_S)
+            audit.log_event("unlock_backoff", attempt=self.failures, delay_s=delay)
+            (self._sleep or time.sleep)(delay)
         try:
             session = unlock(self.path, password, **session_kwargs)
         except UnlockError:

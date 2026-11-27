@@ -10,6 +10,7 @@ import base64
 import binascii
 import json
 import os
+import stat
 import tempfile
 from dataclasses import dataclass
 
@@ -22,6 +23,10 @@ GCM_TAG_LEN = 16
 
 class StorageError(Exception):
     """The file is missing structure, malformed or too large."""
+
+
+class InsecureVaultError(Exception):
+    """The vault file is a symlink, not ours, or readable by other users."""
 
 
 @dataclass(frozen=True)
@@ -110,7 +115,25 @@ def serialize(vf: VaultFile) -> bytes:
 
 
 def exists(path: str) -> bool:
-    return os.path.exists(path)
+    return os.path.lexists(path)
+
+
+def check_private(path: str) -> None:
+    """Refuse to open a vault that other users could have read or replaced.
+
+    Raises FileNotFoundError if it does not exist, InsecureVaultError if it is a
+    symlink, not a regular file, owned by someone else, or accessible to
+    group/others. POSIX only; skipped on Windows.
+    """
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise InsecureVaultError("vault is not a regular file")
+    if os.name == "nt":
+        return
+    if st.st_uid != os.getuid():
+        raise InsecureVaultError("vault is owned by another user")
+    if st.st_mode & 0o077:
+        raise InsecureVaultError("vault permissions are too open")
 
 
 def read_vault(path: str) -> VaultFile:
@@ -142,6 +165,8 @@ def _fsync_dir(directory: str) -> None:
 def write_vault(path: str, vf: VaultFile) -> None:
     """Temp file in the same directory -> fsync -> .bak of old file -> atomic rename."""
     path = os.path.abspath(path)
+    if os.path.islink(path):
+        raise InsecureVaultError("vault is a symbolic link")
     directory = os.path.dirname(path)
     os.makedirs(directory, mode=0o700, exist_ok=True)
     data = serialize(vf)
