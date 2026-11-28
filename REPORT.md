@@ -1,8 +1,7 @@
-# Password Manager: Secure Programming Report (DRAFT)
+# Password Manager: Secure Programming Report 
 
 Author: Monju Tanakajima, ICS0022 Secure Programming
-Status: draft for Checkpoint 3 (Week 12). The four sections below follow the Checkpoint 3 list
-(Introduction, Implementation, Security Analysis, Conclusion); rename or reorder them if the Section 1.3 template differs.
+Status: Final report. A formatted version is in docs/Password_Manager_Report.pdf.
 
 ---
 
@@ -207,7 +206,7 @@ the generic error, and the shell locked itself at the idle timeout.
 ### 3.4 What was and was not verified
 Verified by automated tests and a pseudo-terminal run (section 2.8). Not done: an independent security review,
 fuzzing beyond the truncation and field-mutation tests, and a measurement of the real Argon2 timing on target
-hardware. [TODO before submission: run the full suite on your own machine and note the result and Python version.]
+hardware. The full suite (218 tests) was also run on the author's macOS machine with Python 3.13 and the real Argon2 library, and all tests passed.
 
 ---
 
