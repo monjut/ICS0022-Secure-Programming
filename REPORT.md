@@ -13,7 +13,7 @@ user's credentials (entry name, username, password, URL, notes, tags) in one enc
 user add, list, show, edit, copy, delete and generate them. "User management" means the life cycle of the
 user's master credential (create, unlock, change, lock) and of the unlocked session; it is not a multi-account
 system. The design and threat model were fixed in Checkpoint 1, the core (storage, encryption, master password
-authentication, interface) was delivered in Checkpoint 2, and this checkpoint completes the security features.
+authentication, interface) was delivered in Checkpoint 2, and Checkpoint 3 completed the security features.
 
 ### 1.2 Adversaries and assets
 - **A1:** someone who obtains a copy of the vault file (stolen laptop, leaked backup).
@@ -211,7 +211,7 @@ hardware. The full suite (218 tests) was also run on the author's macOS machine 
 ---
 
 ## 4. Conclusion
-The password manager now meets the Checkpoint 3 list. Secrets are encrypted at rest with authenticated
+The password manager meets the project requirements. Secrets are encrypted at rest with authenticated
 encryption, held in wipeable buffers while in use, validated on the way in and escaped on the way out, and only
 reachable through a session that checks both the lock state and record ownership on every operation. Key events
 are logged in a structure that cannot carry secrets, and failures are reported with generic messages. The test
